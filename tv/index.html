@@ -47,14 +47,27 @@
     if (!ok) throw new Error('bad key');
     return new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-CBC', iv: iv }, keys.enc, ct));
   }
+  // One render at a time, drawn off-screen and then copied in: overlapping pdf.js renders on one
+  // canvas (first load + resize when the kiosk window settles) left the board flipped and half size.
+  var renderTask = null, renderedFor = '';
   async function render() {
-    if (!lastDoc) return;
+    if (!lastDoc || !innerWidth || !innerHeight) return;
+    if (renderTask) { try { renderTask.cancel(); } catch (e) {} renderTask = null; }
+    var key = lastSig + '|' + innerWidth + 'x' + innerHeight;
     var page = await lastDoc.getPage(1), v = page.getViewport({ scale: 1 });
     var s = Math.min(innerWidth / v.width, innerHeight / v.height), dpr = window.devicePixelRatio || 1;
     var vp = page.getViewport({ scale: s * dpr });
-    canvas.width = Math.floor(vp.width); canvas.height = Math.floor(vp.height);
-    canvas.style.width = Math.floor(vp.width / dpr) + 'px'; canvas.style.height = Math.floor(vp.height / dpr) + 'px';
-    await page.render({ canvasContext: canvas.getContext('2d'), viewport: vp }).promise;
+    var off = document.createElement('canvas');
+    off.width = Math.floor(vp.width); off.height = Math.floor(vp.height);
+    var task = page.render({ canvasContext: off.getContext('2d'), viewport: vp });
+    renderTask = task;
+    try { await task.promise; } catch (e) { return; }
+    if (renderTask !== task) return;
+    renderTask = null;
+    canvas.width = off.width; canvas.height = off.height;
+    canvas.style.width = Math.floor(off.width / dpr) + 'px'; canvas.style.height = Math.floor(off.height / dpr) + 'px';
+    var ctx = canvas.getContext('2d'); ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.drawImage(off, 0, 0);
+    renderedFor = key;
   }
   function paintStamp() {
     if (!lastStamp) return;
@@ -75,6 +88,8 @@
         lastDoc = await pdfjsLib.getDocument({ data: bytes }).promise;
         lastSig = f.sig;
         await render();
+      } else if (renderedFor !== lastSig + '|' + innerWidth + 'x' + innerHeight) {
+        await render();   // window size changed since the last good render (kiosk tab shown/resized)
       }
       show('');
     } catch (e) {
@@ -82,7 +97,9 @@
     }
     paintStamp();
   }
-  addEventListener('resize', function () { render(); });
+  var rt = null;
+  addEventListener('resize', function () { clearTimeout(rt); rt = setTimeout(render, 400); });
+  document.addEventListener('visibilitychange', function () { if (!document.hidden) { clearTimeout(rt); rt = setTimeout(render, 200); } });
   tick(); setInterval(tick, REFRESH_MS);
 })();
 </script>
