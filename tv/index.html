@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<meta name="referrer" content="no-referrer">
+<title>AM-HUB WEST TV</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #0b1f3a; overflow: hidden; font-family: Segoe UI, Arial, sans-serif; }
+  #wrap { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; }
+  canvas { display: block; background: #fff; }
+  #msg { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; color: #fff; font-size: 28px; text-align: center; padding: 40px; }
+  #stamp { position: fixed; right: 8px; bottom: 6px; font-size: 12px; color: #8aa0bf; background: rgba(11,31,58,.75); padding: 2px 8px; border-radius: 4px; }
+  #stamp.stale { color: #fff; background: #c62828; font-size: 16px; }
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="c"></canvas></div>
+<div id="msg">Loading...</div>
+<div id="stamp"></div>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+<script>
+// Encrypted TV board viewer. The data file holds only AES-CBC + HMAC-SHA256 ciphertext;
+// the key is in this page's #fragment (never sent to any server).
+(function () {
+  var DATA = 'https://raw.githubusercontent.com/amhubwest/driver-checkin/tv-data/tv.json';
+  var REFRESH_MS = 60000, STALE_MIN = 30;
+  var hp = new URLSearchParams(location.hash.slice(1));
+  var which = hp.get('f') || 'rfq', keyB64 = hp.get('k') || '';
+  var msg = document.getElementById('msg'), stamp = document.getElementById('stamp'), canvas = document.getElementById('c');
+  var lastSig = '', lastDoc = null, keys = null, lastStamp = null;
+  pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+
+  function show(t) { msg.textContent = t; msg.style.display = t ? 'flex' : 'none'; }
+  function b64(s) { s = s.replace(/-/g, '+').replace(/_/g, '/'); while (s.length % 4) s += '='; var b = atob(s), u = new Uint8Array(b.length); for (var i = 0; i < b.length; i++) u[i] = b.charCodeAt(i); return u; }
+  async function hmacKey(raw, use) { return crypto.subtle.importKey('raw', raw, { name: 'HMAC', hash: 'SHA-256' }, false, [use]); }
+  async function derive() {
+    var master = await hmacKey(b64(keyB64), 'sign'), te = new TextEncoder();
+    var enc = new Uint8Array(await crypto.subtle.sign('HMAC', master, te.encode('enc')));
+    var mac = new Uint8Array(await crypto.subtle.sign('HMAC', master, te.encode('mac')));
+    return { enc: await crypto.subtle.importKey('raw', enc, { name: 'AES-CBC' }, false, ['decrypt']), mac: await hmacKey(mac, 'verify') };
+  }
+  async function open(blob) {
+    var u = b64(blob), iv = u.slice(0, 16), tag = u.slice(u.length - 32), ct = u.slice(16, u.length - 32);
+    var ok = await crypto.subtle.verify('HMAC', keys.mac, tag, u.slice(0, u.length - 32));
+    if (!ok) throw new Error('bad key');
+    return new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-CBC', iv: iv }, keys.enc, ct));
+  }
+  async function render() {
+    if (!lastDoc) return;
+    var page = await lastDoc.getPage(1), v = page.getViewport({ scale: 1 });
+    var s = Math.min(innerWidth / v.width, innerHeight / v.height), dpr = window.devicePixelRatio || 1;
+    var vp = page.getViewport({ scale: s * dpr });
+    canvas.width = Math.floor(vp.width); canvas.height = Math.floor(vp.height);
+    canvas.style.width = Math.floor(vp.width / dpr) + 'px'; canvas.style.height = Math.floor(vp.height / dpr) + 'px';
+    await page.render({ canvasContext: canvas.getContext('2d'), viewport: vp }).promise;
+  }
+  function paintStamp() {
+    if (!lastStamp) return;
+    var age = (Date.now() - lastStamp.getTime()) / 60000;
+    stamp.textContent = (age > STALE_MIN ? 'NOT UPDATING since ' : 'Updated ') + lastStamp.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+    stamp.className = age > STALE_MIN ? 'stale' : '';
+  }
+  async function tick() {
+    try {
+      if (!keys) keys = await derive();
+      var r = await fetch(DATA + '?t=' + Date.now(), { cache: 'no-store' });
+      if (!r.ok) throw new Error('data ' + r.status);
+      var d = await r.json(), f = d.files && d.files[which];
+      if (!f) throw new Error('no board "' + which + '"');
+      lastStamp = new Date(f.at);
+      if (f.sig !== lastSig) {
+        var bytes = await open(f.data);
+        lastDoc = await pdfjsLib.getDocument({ data: bytes }).promise;
+        lastSig = f.sig;
+        await render();
+      }
+      show('');
+    } catch (e) {
+      if (!lastDoc) show(e.message === 'bad key' || !keyB64 ? 'This TV link is missing its key.' : 'Waiting for the board... (' + e.message + ')');
+    }
+    paintStamp();
+  }
+  addEventListener('resize', function () { render(); });
+  tick(); setInterval(tick, REFRESH_MS);
+})();
+</script>
+</body>
+</html>
